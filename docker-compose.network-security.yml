@@ -1,0 +1,260 @@
+# Village Marketplace - Network Security Configuration
+# This extends the base docker-compose.yml with enhanced network security
+
+version: '3.8'
+
+services:
+  # Main API with network restrictions
+  api:
+    networks:
+      - frontend
+      - backend
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+          cpus: '0.5'
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+    read_only: true
+    tmpfs:
+      - /tmp:size=100M,noexec,nosuid,nodev
+      - /var/run:size=100M,noexec,nosuid,nodev
+    volumes:
+      - ./api:/app:ro
+      - ./logs:/app/logs:rw
+    environment:
+      - NODE_ENV=production
+      - NETWORK_INTERFACE=0.0.0.0
+      - ALLOWED_IPS=10.0.0.0/8,172.16.0.0/12,192.168.0.0/16
+
+  # MongoDB with backend network only
+  mongodb:
+    networks:
+      - backend
+    deploy:
+      resources:
+        limits:
+          memory: 1G
+          cpus: '1.0'
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - SETUID
+      - SETGID
+    user: "999:999"
+    volumes:
+      - mongodb_data:/data/db:rw
+      - ./mongodb/mongod.conf:/etc/mongod.conf:ro
+    command: ["mongod", "--config", "/etc/mongod.conf"]
+
+  # Redis with backend network only  
+  redis:
+    networks:
+      - backend
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+          cpus: '0.25'
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    user: "999:999"
+    volumes:
+      - redis_data:/data:rw
+      - ./redis/redis.conf:/etc/redis/redis.conf:ro
+    command: ["redis-server", "/etc/redis/redis.conf"]
+
+  # MinIO with backend network only
+  minio:
+    networks:
+      - backend
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+          cpus: '0.5'
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    user: "1000:1000"
+    volumes:
+      - minio_data:/data:rw
+      - ./minio/policies:/etc/minio/policies:ro
+
+  # RabbitMQ with backend network only
+  rabbitmq:
+    networks:
+      - backend
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+          cpus: '0.5'
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    user: "999:999"
+
+  # FAISS service with backend network only
+  faiss:
+    networks:
+      - backend
+    deploy:
+      resources:
+        limits:
+          memory: 1G
+          cpus: '1.0'
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp:size=100M,noexec,nosuid,nodev
+
+  # Gen service with limited network access
+  gen-service:
+    networks:
+      - backend
+      - external # Only for API calls
+    deploy:
+      resources:
+        limits:
+          memory: 1G
+          cpus: '1.0'
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp:size=100M,noexec,nosuid,nodev
+
+  # Image processor with backend network only
+  image-processor:
+    networks:
+      - backend
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+          cpus: '0.5'
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp:size=200M,noexec,nosuid,nodev
+
+  # Reverse proxy with frontend network only
+  nginx:
+    image: nginx:alpine
+    networks:
+      - frontend
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./nginx/ssl:/etc/nginx/ssl:ro
+      - ./nginx/conf.d:/etc/nginx/conf.d:ro
+    deploy:
+      resources:
+        limits:
+          memory: 128M
+          cpus: '0.1'
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+    depends_on:
+      - api
+
+  # Network monitor for security
+  network-monitor:
+    image: nicolaka/netshoot
+    networks:
+      - frontend
+      - backend
+    command: ["sleep", "infinity"]
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+    security_opt:
+      - no-new-privileges:true
+    profiles:
+      - debug
+
+networks:
+  # Frontend network - only for public-facing services
+  frontend:
+    driver: bridge
+    driver_opts:
+      com.docker.network.bridge.name: "village-frontend"
+    ipam:
+      config:
+        - subnet: 172.20.0.0/24
+          gateway: 172.20.0.1
+    labels:
+      com.village-marketplace.network.type: "frontend"
+
+  # Backend network - for internal services communication
+  backend:
+    driver: bridge
+    driver_opts:
+      com.docker.network.bridge.name: "village-backend"
+    ipam:
+      config:
+        - subnet: 172.21.0.0/24
+          gateway: 172.21.0.1
+    internal: true # No external internet access
+    labels:
+      com.village-marketplace.network.type: "backend"
+
+  # External network - limited services with internet access
+  external:
+    driver: bridge
+    driver_opts:
+      com.docker.network.bridge.name: "village-external"
+    ipam:
+      config:
+        - subnet: 172.22.0.0/24
+          gateway: 172.22.0.1
+    labels:
+      com.village-marketplace.network.type: "external"
+
+volumes:
+  mongodb_data:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ./data/mongodb
+  
+  redis_data:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ./data/redis
+  
+  minio_data:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ./data/minio

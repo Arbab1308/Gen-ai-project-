@@ -1,0 +1,164 @@
+# Village Marketplace - Backup Cron Configuration
+# Automated backup scheduling with different frequencies
+
+# IMPORTANT: Load environment variables before running backups
+# Make sure to set the correct paths for your environment
+
+# Environment variables for cron jobs
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+SHELL=/bin/bash
+
+# Project paths (adjust these for your environment)
+PROJECT_ROOT=/path/to/village-marketplace
+BACKUP_SCRIPT=/path/to/village-marketplace/scripts/backup.sh
+LOG_DIR=/path/to/village-marketplace/logs
+
+# Environment file path (for loading secrets)
+ENV_FILE=/path/to/village-marketplace/.env
+
+# =============================================================================
+# BACKUP SCHEDULES
+# =============================================================================
+
+# Daily full backup at 2:00 AM (includes MongoDB, Redis, and application files)
+# This runs every day to ensure data protection
+0 2 * * * cd $PROJECT_ROOT && source $ENV_FILE && $BACKUP_SCRIPT >> $LOG_DIR/cron-backup.log 2>&1
+
+# Weekly cleanup of old backups (Sunday at 3:00 AM)
+# Removes backups older than retention period
+0 3 * * 0 cd $PROJECT_ROOT && source $ENV_FILE && $BACKUP_SCRIPT --cleanup >> $LOG_DIR/cron-cleanup.log 2>&1
+
+# Monthly verification of backups (1st day of month at 4:00 AM)
+# Verifies integrity of existing backups
+0 4 1 * * cd $PROJECT_ROOT && source $ENV_FILE && $BACKUP_SCRIPT --verify >> $LOG_DIR/cron-verify.log 2>&1
+
+# =============================================================================
+# HIGH-FREQUENCY BACKUP SCHEDULES (Optional for critical systems)
+# =============================================================================
+
+# Hourly MongoDB-only backup during business hours (9 AM to 6 PM, weekdays)
+# Uncomment for high-frequency database backups
+# 0 9-18 * * 1-5 cd $PROJECT_ROOT && source $ENV_FILE && $BACKUP_SCRIPT --mongodb-only >> $LOG_DIR/cron-mongodb-hourly.log 2>&1
+
+# Every 4 hours Redis backup (for high-traffic systems)
+# Uncomment for frequent session/cache backups
+# 0 */4 * * * cd $PROJECT_ROOT && source $ENV_FILE && $BACKUP_SCRIPT --redis-only >> $LOG_DIR/cron-redis-4h.log 2>&1
+
+# =============================================================================
+# LOW-FREQUENCY BACKUP SCHEDULES
+# =============================================================================
+
+# Weekly full backup to remote storage (Saturday at 1:00 AM)
+# Enables remote backup upload for offsite storage
+# 0 1 * * 6 cd $PROJECT_ROOT && source $ENV_FILE && REMOTE_BACKUP_ENABLED=true $BACKUP_SCRIPT >> $LOG_DIR/cron-remote-backup.log 2>&1
+
+# Monthly application files backup (1st day of month at 1:00 AM)
+# Backs up configuration files and scripts monthly
+0 1 1 * * cd $PROJECT_ROOT && source $ENV_FILE && $BACKUP_SCRIPT --files-only >> $LOG_DIR/cron-files-monthly.log 2>&1
+
+# =============================================================================
+# MONITORING AND ALERTING
+# =============================================================================
+
+# Daily backup status check at 8:00 AM
+# Verifies that backups completed successfully
+# 0 8 * * * cd $PROJECT_ROOT && bash -c 'if [ ! -f $LOG_DIR/backup.log ] || ! tail -10 $LOG_DIR/backup.log | grep -q "Backup Completed"; then echo "Backup may have failed" | mail -s "Village Marketplace Backup Alert" admin@example.com; fi'
+
+# =============================================================================
+# EXAMPLE CONFIGURATIONS FOR DIFFERENT ENVIRONMENTS
+# =============================================================================
+
+# DEVELOPMENT ENVIRONMENT (less frequent backups)
+# 0 6 * * * cd $PROJECT_ROOT && source $ENV_FILE && $BACKUP_SCRIPT >> $LOG_DIR/cron-dev-backup.log 2>&1
+
+# STAGING ENVIRONMENT (daily backups with verification)
+# 0 1 * * * cd $PROJECT_ROOT && source $ENV_FILE && $BACKUP_SCRIPT >> $LOG_DIR/cron-staging-backup.log 2>&1
+# 0 2 * * * cd $PROJECT_ROOT && source $ENV_FILE && $BACKUP_SCRIPT --verify >> $LOG_DIR/cron-staging-verify.log 2>&1
+
+# PRODUCTION ENVIRONMENT (multiple backups with remote storage)
+# 0 0 * * * cd $PROJECT_ROOT && source $ENV_FILE && $BACKUP_SCRIPT >> $LOG_DIR/cron-prod-backup.log 2>&1
+# 0 */6 * * * cd $PROJECT_ROOT && source $ENV_FILE && $BACKUP_SCRIPT --mongodb-only >> $LOG_DIR/cron-prod-mongodb.log 2>&1
+# 0 1 * * 0 cd $PROJECT_ROOT && source $ENV_FILE && REMOTE_BACKUP_ENABLED=true $BACKUP_SCRIPT >> $LOG_DIR/cron-prod-remote.log 2>&1
+
+# =============================================================================
+# LOG ROTATION (Optional - use logrotate instead for better control)
+# =============================================================================
+
+# Compress old log files weekly (Sunday at 5:00 AM)
+# 0 5 * * 0 find $LOG_DIR -name "*.log" -type f -mtime +7 -exec gzip {} \;
+
+# Remove very old compressed logs (monthly)
+# 0 6 1 * * find $LOG_DIR -name "*.log.gz" -type f -mtime +90 -delete
+
+# =============================================================================
+# USAGE INSTRUCTIONS
+# =============================================================================
+
+# To install this cron configuration:
+# 1. Adjust the paths in this file to match your environment
+# 2. Copy this file to /etc/cron.d/village-marketplace-backup (as root)
+# 3. Or add to user crontab: crontab -e, then copy the desired lines
+# 
+# For user crontab installation:
+# crontab -l > /tmp/current-cron
+# cat this-file >> /tmp/current-cron
+# crontab /tmp/current-cron
+# 
+# To view current cron jobs:
+# crontab -l
+# 
+# To edit cron jobs:
+# crontab -e
+# 
+# To remove all cron jobs:
+# crontab -r
+
+# =============================================================================
+# TROUBLESHOOTING
+# =============================================================================
+
+# Common issues and solutions:
+# 
+# 1. Environment variables not loaded:
+#    - Ensure the source $ENV_FILE command works
+#    - Test with: cd $PROJECT_ROOT && source $ENV_FILE && env | grep MONGODB
+# 
+# 2. Script not executable:
+#    - chmod +x /path/to/backup.sh
+# 
+# 3. Paths not found:
+#    - Use absolute paths for all commands and directories
+#    - Test commands manually before adding to cron
+# 
+# 4. Permissions issues:
+#    - Ensure cron user has read/write access to project directory
+#    - For Docker environments, user must be able to run docker commands
+# 
+# 5. Silent failures:
+#    - Check log files in $LOG_DIR
+#    - Add email notifications for critical failures
+#    - Use >> for appending logs, not > which overwrites
+
+# =============================================================================
+# SECURITY CONSIDERATIONS
+# =============================================================================
+
+# 1. File permissions:
+#    - Restrict access to this cron file (chmod 600)
+#    - Ensure backup directories have proper permissions (750)
+#    - Protect log files from unauthorized access (640)
+# 
+# 2. Environment variables:
+#    - Never put secrets directly in cron files
+#    - Use environment file loading (source $ENV_FILE)
+#    - Consider using a secrets management system
+# 
+# 3. Network security:
+#    - Use encrypted connections for remote backups
+#    - Implement network access controls
+#    - Monitor backup traffic for anomalies
+# 
+# 4. Backup encryption:
+#    - Enable GPG encryption for sensitive data
+#    - Rotate encryption keys regularly
+#    - Store encryption keys securely

@@ -1,0 +1,25 @@
+# Global owners
+* @village-marketplace/maintainers
+
+# Web frontend
+/web/ @village-marketplace/frontend-team
+
+# Backend services  
+/services/ @village-marketplace/backend-team
+
+# Infrastructure
+/infra/ @village-marketplace/devops-team
+
+# Machine Learning
+/ml/ @village-marketplace/ml-team
+
+# Documentation
+/docs/ @village-marketplace/maintainers
+*.md @village-marketplace/maintainers
+
+# Configuration files
+/.github/ @village-marketplace/maintainers
+package.json @village-marketplace/maintainers
+tsconfig.json @village-marketplace/maintainers
+.eslintrc.js @village-marketplace/maintainers
+.prettierrc.js @village-marketplace/maintainers

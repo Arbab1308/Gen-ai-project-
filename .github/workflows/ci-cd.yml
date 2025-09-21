@@ -1,0 +1,392 @@
+name: Village Marketplace CI/CD
+# Automated, secure, repeatable deploys for protecting artisan data
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main]
+  release:
+    types: [published]
+
+env:
+  REGISTRY: ghcr.io
+  REGISTRY_USERNAME: ${{ github.actor }}
+  REGISTRY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
+
+jobs:
+  # 🔍 Security & Quality Checks
+  security-audit:
+    name: Security Audit & Code Quality
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '18'
+          cache: 'npm'
+          
+      - name: Install dependencies
+        run: npm ci
+        
+      - name: Run ESLint security checks
+        run: npm run lint
+        
+      - name: Run Prettier format check
+        run: npm run format:check
+        
+      - name: TypeScript type checking
+        run: npm run type-check
+        
+      - name: NPM security audit
+        run: npm audit --audit-level=high
+        
+      - name: Snyk security scan
+        uses: snyk/actions/node@master
+        env:
+          SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+        with:
+          args: --severity-threshold=high
+          
+  # 🧪 Unit & Integration Tests
+  test:
+    name: Unit & Integration Tests
+    runs-on: ubuntu-latest
+    services:
+      mongodb:
+        image: mongo:6.0
+        env:
+          MONGO_INITDB_ROOT_USERNAME: admin
+          MONGO_INITDB_ROOT_PASSWORD: password
+        ports:
+          - 27017:27017
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+          
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '18'
+          cache: 'npm'
+          
+      - name: Install dependencies
+        run: npm ci
+        
+      - name: Run unit tests
+        run: npm test
+        env:
+          NODE_ENV: test
+          MONGO_URI: mongodb://admin:password@localhost:27017/test?authSource=admin
+          REDIS_URL: redis://localhost:6379
+          
+      - name: Generate test coverage
+        run: npm run test:coverage
+        
+      - name: Upload coverage to Codecov
+        uses: codecov/codecov-action@v3
+        with:
+          file: ./coverage/lcov.info
+          fail_ci_if_error: true
+          
+  # 🐳 Build & Security Scan Docker Images
+  build-and-scan:
+    name: Build & Scan Docker Images
+    runs-on: ubuntu-latest
+    needs: [security-audit, test]
+    strategy:
+      matrix:
+        service: [api, web, gen-service, image-processor, faiss]
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+        
+      - name: Login to Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ env.REGISTRY_USERNAME }}
+          password: ${{ env.REGISTRY_PASSWORD }}
+          
+      - name: Extract metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ github.repository_owner }}/village-marketplace-${{ matrix.service }}
+          tags: |
+            type=ref,event=branch
+            type=ref,event=pr
+            type=sha,prefix={{branch}}-
+            type=raw,value=latest,enable={{is_default_branch}}
+            
+      - name: Build Docker image
+        uses: docker/build-push-action@v5
+        with:
+          context: ./${{ matrix.service == 'api' && 'api' || matrix.service == 'web' && 'web' || format('services/{0}', matrix.service) }}
+          platforms: linux/amd64,linux/arm64
+          push: false
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          load: true
+          
+      - name: Run Trivy vulnerability scanner
+        uses: aquasecurity/trivy-action@master
+        with:
+          image-ref: ${{ env.REGISTRY }}/${{ github.repository_owner }}/village-marketplace-${{ matrix.service }}:latest
+          format: 'sarif'
+          output: 'trivy-results-${{ matrix.service }}.sarif'
+          severity: 'CRITICAL,HIGH'
+          exit-code: '1'
+          
+      - name: Upload Trivy scan results to GitHub Security tab
+        uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        with:
+          sarif_file: 'trivy-results-${{ matrix.service }}.sarif'
+          
+      - name: Push Docker image (on main branch)
+        if: github.ref == 'refs/heads/main'
+        uses: docker/build-push-action@v5
+        with:
+          context: ./${{ matrix.service == 'api' && 'api' || matrix.service == 'web' && 'web' || format('services/{0}', matrix.service) }}
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          
+  # 🚀 Deploy to Staging
+  deploy-staging:
+    name: Deploy to Staging
+    runs-on: ubuntu-latest
+    needs: [build-and-scan]
+    if: github.ref == 'refs/heads/main'
+    environment: staging
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        
+      - name: Deploy to staging environment
+        run: |
+          echo "🚀 Deploying to staging environment..."
+          # For free alternatives, deploy to Railway, Render, or Fly.io
+          # This would be customized based on your chosen platform
+          
+          # Example for Railway
+          # railway deploy --service api --environment staging
+          
+          # Example for Docker Compose deployment
+          docker compose -f docker-compose.yml -f docker-compose.staging.yml up -d
+          
+      - name: Run staging smoke tests
+        run: |
+          echo "🔍 Running staging smoke tests..."
+          # Wait for services to be ready
+          sleep 30
+          
+          # Basic health checks
+          curl -f https://staging-api.village-marketplace.app/health || exit 1
+          curl -f https://staging.village-marketplace.app || exit 1
+          
+          # API functionality tests
+          npm run test:e2e:staging
+          
+      - name: Notify deployment status
+        uses: 8398a7/action-slack@v3
+        if: always()
+        with:
+          status: ${{ job.status }}
+          channel: '#deployments'
+          webhook_url: ${{ secrets.SLACK_WEBHOOK }}
+          
+  # 🌟 Canary Deployment to Production
+  deploy-production:
+    name: Canary Deploy to Production
+    runs-on: ubuntu-latest
+    needs: [deploy-staging]
+    if: github.event_name == 'release'
+    environment: production
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        
+      - name: Deploy canary (10% traffic)
+        run: |
+          echo "🕯️ Starting canary deployment (10% traffic)..."
+          # Canary deployment logic here
+          # This would depend on your load balancer/platform
+          
+      - name: Run production smoke tests
+        run: |
+          echo "🔍 Running production smoke tests..."
+          npm run test:e2e:production
+          
+      - name: Monitor canary metrics
+        run: |
+          echo "📊 Monitoring canary metrics for 5 minutes..."
+          # Monitor error rates, response times, etc.
+          # This would integrate with your monitoring platform
+          sleep 300
+          
+          # Check if error rate is acceptable
+          ERROR_RATE=$(curl -s "https://api.village-marketplace.app/metrics/error-rate")
+          if (( $(echo "$ERROR_RATE > 0.05" | bc -l) )); then
+            echo "❌ Error rate too high: $ERROR_RATE"
+            exit 1
+          fi
+          
+      - name: Increase traffic to 50%
+        run: |
+          echo "📈 Increasing traffic to 50%..."
+          # Update load balancer configuration
+          
+      - name: Monitor 50% deployment
+        run: |
+          echo "📊 Monitoring 50% deployment for 5 minutes..."
+          sleep 300
+          
+          # Additional monitoring checks
+          RESPONSE_TIME=$(curl -s "https://api.village-marketplace.app/metrics/response-time")
+          if (( $(echo "$RESPONSE_TIME > 2000" | bc -l) )); then
+            echo "❌ Response time too high: ${RESPONSE_TIME}ms"
+            exit 1
+          fi
+          
+      - name: Full deployment (100% traffic)
+        run: |
+          echo "🎯 Deploying to 100% traffic..."
+          # Complete the deployment
+          
+      - name: Verify full deployment
+        run: |
+          echo "✅ Verifying full deployment..."
+          npm run test:e2e:production
+          
+      - name: Notify successful deployment
+        uses: 8398a7/action-slack@v3
+        with:
+          status: success
+          channel: '#deployments'
+          webhook_url: ${{ secrets.SLACK_WEBHOOK }}
+          custom_payload: |
+            {
+              text: "🎉 Village Marketplace successfully deployed to production!",
+              attachments: [{
+                color: "good",
+                fields: [{
+                  title: "Release",
+                  value: "${{ github.event.release.tag_name }}",
+                  short: true
+                }]
+              }]
+            }
+            
+  # 🔄 Automatic Rollback on Failure
+  rollback-on-failure:
+    name: Automatic Rollback
+    runs-on: ubuntu-latest
+    needs: [deploy-production]
+    if: failure()
+    environment: production
+    
+    steps:
+      - name: Rollback to previous version
+        run: |
+          echo "🔄 Rolling back to previous version..."
+          # Rollback logic here
+          # This would revert traffic to the previous stable version
+          
+      - name: Verify rollback
+        run: |
+          echo "✅ Verifying rollback..."
+          npm run test:e2e:production
+          
+      - name: Notify rollback
+        uses: 8398a7/action-slack@v3
+        with:
+          status: failure
+          channel: '#incidents'
+          webhook_url: ${{ secrets.SLACK_WEBHOOK }}
+          custom_payload: |
+            {
+              text: "🚨 ALERT: Village Marketplace deployment failed and was rolled back!",
+              attachments: [{
+                color: "danger",
+                fields: [{
+                  title: "Failed Release",
+                  value: "${{ github.event.release.tag_name }}",
+                  short: true
+                }, {
+                  title: "Action Required",
+                  value: "Please investigate deployment failure",
+                  short: true
+                }]
+              }]
+            }
+            
+  # 📊 Performance & Security Monitoring
+  post-deploy-monitoring:
+    name: Post-Deploy Monitoring
+    runs-on: ubuntu-latest
+    needs: [deploy-production]
+    if: success()
+    
+    steps:
+      - name: Run performance tests
+        run: |
+          echo "⚡ Running performance tests..."
+          # Load testing with k6 or artillery
+          npx k6 run tests/performance/load-test.js
+          
+      - name: Security scan of live site
+        run: |
+          echo "🛡️ Security scanning live site..."
+          # OWASP ZAP baseline scan
+          docker run -t owasp/zap2docker-stable zap-baseline.py \
+            -t https://village-marketplace.app \
+            -J zap-report.json
+            
+      - name: Upload security scan results
+        uses: actions/upload-artifact@v3
+        with:
+          name: security-scan-results
+          path: zap-report.json
+          
+  # 🧹 Cleanup
+  cleanup:
+    name: Cleanup Resources
+    runs-on: ubuntu-latest
+    needs: [deploy-production, rollback-on-failure]
+    if: always()
+    
+    steps:
+      - name: Clean up temporary resources
+        run: |
+          echo "🧹 Cleaning up temporary deployment resources..."
+          # Clean up any temporary infrastructure or containers
+          
+      - name: Prune old Docker images
+        run: |
+          echo "🗑️ Pruning old container images..."
+          # Keep only the last 5 versions of each service
+          docker image prune -f
+          
+      - name: Update deployment status
+        run: |
+          echo "📝 Updating deployment status..."
+          # Update status page or internal dashboards

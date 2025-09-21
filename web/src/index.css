@@ -1,0 +1,26 @@
+@import "tailwindcss";
+
+/* Custom component styles using Tailwind */
+.btn-primary {
+  @apply bg-pink-600 text-white px-4 py-2 rounded-lg font-medium border-0 cursor-pointer transition-colors duration-200 inline-flex items-center gap-2;
+}
+
+.btn-primary:hover {
+  @apply bg-pink-700;
+}
+
+.btn-primary:disabled {
+  @apply bg-gray-400 cursor-not-allowed;
+}
+
+.btn-secondary {
+  @apply bg-gray-200 text-gray-700 px-4 py-2 rounded-lg font-medium border-0 cursor-pointer transition-colors duration-200;
+}
+
+.btn-secondary:hover {
+  @apply bg-gray-300;
+}
+
+.card {
+  @apply bg-white rounded-xl shadow-lg p-6 border border-gray-200 mb-4;
+}

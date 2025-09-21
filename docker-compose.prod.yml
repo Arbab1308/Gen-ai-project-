@@ -1,0 +1,434 @@
+# Production Docker Compose with Security Hardening
+# Village Marketplace - Protecting Artisan Data
+
+version: '3.8'
+
+secrets:
+  db_password:
+    external: true
+  jwt_private_key:
+    external: true
+  jwt_public_key:
+    external: true
+  hf_api_key:
+    external: true
+  minio_root_password:
+    external: true
+
+networks:
+  village-internal:
+    driver: bridge
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.20.0.0/16
+  village-external:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.21.0.0/16
+
+services:
+  # Reverse Proxy / Load Balancer
+  traefik:
+    image: traefik:v3.0
+    container_name: vm_traefik
+    restart: unless-stopped
+    command:
+      - --api.dashboard=true
+      - --providers.docker=true
+      - --providers.docker.exposedbydefault=false
+      - --entrypoints.web.address=:80
+      - --entrypoints.websecure.address=:443
+      - --certificatesresolvers.letsencrypt.acme.tlschallenge=true
+      - --certificatesresolvers.letsencrypt.acme.email=${ACME_EMAIL}
+      - --certificatesresolvers.letsencrypt.acme.storage=/letsencrypt/acme.json
+      - --log.level=INFO
+      - --accesslog=true
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - traefik_letsencrypt:/letsencrypt
+    networks:
+      - village-external
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.dashboard.rule=Host(`traefik.${DOMAIN}`)"
+      - "traefik.http.routers.dashboard.tls.certresolver=letsencrypt"
+      - "traefik.http.routers.dashboard.middlewares=auth"
+      - "traefik.http.middlewares.auth.basicauth.users=${TRAEFIK_AUTH}"
+
+  # Database - MongoDB with Encryption
+  mongo:
+    image: mongo:6.0
+    container_name: vm_mongo_prod
+    restart: unless-stopped
+    command: [
+      "mongod",
+      "--auth",
+      "--bind_ip_all",
+      "--tlsMode", "requireTLS",
+      "--tlsCertificateKeyFile", "/certs/mongodb.pem",
+      "--tlsCAFile", "/certs/ca.pem",
+      "--security.enableEncryption",
+      "--encryptionKeyFile", "/certs/mongodb-keyfile"
+    ]
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: admin
+      MONGO_INITDB_ROOT_PASSWORD_FILE: /run/secrets/db_password
+      MONGO_INITDB_DATABASE: village_market
+    volumes:
+      - mongo_data_prod:/data/db
+      - mongo_certs:/certs:ro
+      - ./init-mongo.js:/docker-entrypoint-initdb.d/init-mongo.js:ro
+    networks:
+      - village-internal
+    secrets:
+      - db_password
+    healthcheck:
+      test: ["CMD", "mongosh", "--eval", "db.adminCommand('ismaster')"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+
+  # Cache - Redis with TLS
+  redis:
+    image: redis:7-alpine
+    container_name: vm_redis_prod
+    restart: unless-stopped
+    command: [
+      "redis-server",
+      "--requirepass", "${REDIS_PASSWORD}",
+      "--tls-port", "6380",
+      "--port", "0",
+      "--tls-cert-file", "/certs/redis.crt",
+      "--tls-key-file", "/certs/redis.key",
+      "--tls-ca-cert-file", "/certs/ca.crt",
+      "--save", "60", "1000"
+    ]
+    volumes:
+      - redis_data_prod:/data
+      - redis_certs:/certs:ro
+    networks:
+      - village-internal
+    healthcheck:
+      test: ["CMD", "redis-cli", "--tls", "-p", "6380", "ping"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # Object Storage - MinIO with Encryption
+  minio:
+    image: quay.io/minio/minio:latest
+    container_name: vm_minio_prod
+    restart: unless-stopped
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: admin
+      MINIO_ROOT_PASSWORD_FILE: /run/secrets/minio_root_password
+      MINIO_SERVER_SSL_ENABLED: "true"
+      MINIO_ENCRYPT_ENABLE: "true"
+      MINIO_KMS_SECRET_KEY: "village-marketplace:${MINIO_KMS_KEY}"
+    volumes:
+      - minio_data_prod:/data
+      - minio_certs:/certs:ro
+    networks:
+      - village-internal
+      - village-external
+    secrets:
+      - minio_root_password
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.minio.rule=Host(`storage.${DOMAIN}`)"
+      - "traefik.http.routers.minio.tls.certresolver=letsencrypt"
+      - "traefik.http.routers.minio.service=minio"
+      - "traefik.http.services.minio.loadbalancer.server.port=9000"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 30s
+      timeout: 20s
+      retries: 3
+
+  # Message Broker - RabbitMQ with TLS
+  rabbitmq:
+    image: rabbitmq:3-management-alpine
+    container_name: vm_rabbitmq_prod
+    restart: unless-stopped
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASS}
+      RABBITMQ_SSL_CERTFILE: /certs/server.pem
+      RABBITMQ_SSL_KEYFILE: /certs/server.key
+      RABBITMQ_SSL_CACERTFILE: /certs/ca.pem
+    volumes:
+      - rabbitmq_data_prod:/var/lib/rabbitmq
+      - rabbitmq_certs:/certs:ro
+      - ./config/rabbitmq.conf:/etc/rabbitmq/rabbitmq.conf:ro
+    networks:
+      - village-internal
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "check_port_connectivity"]
+      interval: 30s
+      timeout: 30s
+      retries: 3
+
+  # FAISS Vector Search Service
+  faiss:
+    image: ${REGISTRY}/village-marketplace-faiss:${TAG:-latest}
+    container_name: vm_faiss_prod
+    restart: unless-stopped
+    environment:
+      - PYTHONUNBUFFERED=1
+      - LOG_LEVEL=INFO
+    volumes:
+      - faiss_data_prod:/app/data
+    networks:
+      - village-internal
+    read_only: true
+    tmpfs:
+      - /tmp
+    user: "1001:1001"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:5001/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    deploy:
+      resources:
+        limits:
+          memory: 2G
+          cpus: '1.0'
+
+  # Image Processing Service
+  image-processor:
+    image: ${REGISTRY}/village-marketplace-image-processor:${TAG:-latest}
+    container_name: vm_image_processor_prod
+    restart: unless-stopped
+    environment:
+      - PYTHONUNBUFFERED=1
+      - LOG_LEVEL=INFO
+      - MAX_WORKERS=4
+    env_file: .env.prod
+    networks:
+      - village-internal
+    read_only: true
+    tmpfs:
+      - /tmp
+      - /app/temp
+    user: "1001:1001"
+    depends_on:
+      mongo:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+      faiss:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:5002/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    deploy:
+      resources:
+        limits:
+          memory: 4G
+          cpus: '2.0'
+
+  # AI Generation Service
+  gen-service:
+    image: ${REGISTRY}/village-marketplace-gen-service:${TAG:-latest}
+    container_name: vm_gen_service_prod
+    restart: unless-stopped
+    environment:
+      - NODE_ENV=production
+      - LOG_LEVEL=info
+    env_file: .env.prod
+    networks:
+      - village-internal
+    read_only: true
+    tmpfs:
+      - /tmp
+    user: "1001:1001"
+    secrets:
+      - hf_api_key
+    depends_on:
+      mongo:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "node", "-e", "require('http').get('http://localhost:5003/health', (res) => { process.exit(res.statusCode === 200 ? 0 : 1) })"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    deploy:
+      resources:
+        limits:
+          memory: 1G
+          cpus: '0.5'
+
+  # Main API Service
+  api:
+    image: ${REGISTRY}/village-marketplace-api:${TAG:-latest}
+    container_name: vm_api_prod
+    restart: unless-stopped
+    environment:
+      - NODE_ENV=production
+      - LOG_LEVEL=info
+      - PORT=4000
+    env_file: .env.prod
+    networks:
+      - village-internal
+      - village-external
+    read_only: true
+    tmpfs:
+      - /tmp
+    user: "1001:1001"
+    secrets:
+      - db_password
+      - jwt_private_key
+      - jwt_public_key
+    depends_on:
+      mongo:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.api.rule=Host(`api.${DOMAIN}`)"
+      - "traefik.http.routers.api.tls.certresolver=letsencrypt"
+      - "traefik.http.routers.api.middlewares=api-security,api-ratelimit"
+      - "traefik.http.middlewares.api-security.headers.customRequestHeaders.X-Forwarded-Proto=https"
+      - "traefik.http.middlewares.api-security.headers.sslRedirect=true"
+      - "traefik.http.middlewares.api-security.headers.stsSeconds=31536000"
+      - "traefik.http.middlewares.api-security.headers.contentTypeNosniff=true"
+      - "traefik.http.middlewares.api-security.headers.browserXssFilter=true"
+      - "traefik.http.middlewares.api-security.headers.referrerPolicy=strict-origin-when-cross-origin"
+      - "traefik.http.middlewares.api-ratelimit.ratelimit.burst=100"
+    healthcheck:
+      test: ["CMD", "node", "-e", "require('http').get('http://localhost:4000/health', (res) => { process.exit(res.statusCode === 200 ? 0 : 1) })"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    deploy:
+      resources:
+        limits:
+          memory: 2G
+          cpus: '1.0'
+      replicas: 2
+
+  # Web Frontend
+  web:
+    image: ${REGISTRY}/village-marketplace-web:${TAG:-latest}
+    container_name: vm_web_prod
+    restart: unless-stopped
+    environment:
+      - NODE_ENV=production
+      - NEXT_PUBLIC_API_URL=https://api.${DOMAIN}
+    networks:
+      - village-external
+    read_only: true
+    tmpfs:
+      - /tmp
+      - /app/.next/cache
+    user: "1001:1001"
+    depends_on:
+      - api
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.web.rule=Host(`${DOMAIN}`) || Host(`www.${DOMAIN}`)"
+      - "traefik.http.routers.web.tls.certresolver=letsencrypt"
+      - "traefik.http.routers.web.middlewares=web-security"
+      - "traefik.http.middlewares.web-security.headers.customRequestHeaders.X-Forwarded-Proto=https"
+      - "traefik.http.middlewares.web-security.headers.sslRedirect=true"
+      - "traefik.http.middlewares.web-security.headers.stsSeconds=31536000"
+      - "traefik.http.middlewares.web-security.headers.contentTypeNosniff=true"
+      - "traefik.http.middlewares.web-security.headers.browserXssFilter=true"
+      - "traefik.http.middlewares.web-security.headers.contentSecurityPolicy=default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; connect-src 'self' https://api.${DOMAIN}"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:3000/api/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    deploy:
+      resources:
+        limits:
+          memory: 1G
+          cpus: '0.5'
+      replicas: 2
+
+  # Log Aggregation
+  fluentd:
+    image: fluent/fluentd:v1.16-debian
+    container_name: vm_fluentd_prod
+    restart: unless-stopped
+    volumes:
+      - ./config/fluent.conf:/fluentd/etc/fluent.conf
+      - fluentd_logs:/var/log/fluentd
+    networks:
+      - village-internal
+    depends_on:
+      - mongo
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+          cpus: '0.25'
+
+  # Monitoring Agent
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: vm_prometheus_prod
+    restart: unless-stopped
+    volumes:
+      - ./config/prometheus.yml:/etc/prometheus/prometheus.yml
+      - prometheus_data:/prometheus
+    networks:
+      - village-internal
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+      - '--web.console.libraries=/usr/share/prometheus/console_libraries'
+      - '--web.console.templates=/usr/share/prometheus/consoles'
+      - '--web.enable-lifecycle'
+      - '--storage.tsdb.retention.time=30d'
+    deploy:
+      resources:
+        limits:
+          memory: 1G
+          cpus: '0.5'
+
+volumes:
+  traefik_letsencrypt:
+    external: true
+  mongo_data_prod:
+    external: true
+  mongo_certs:
+    external: true
+  redis_data_prod:
+    external: true
+  redis_certs:
+    external: true
+  minio_data_prod:
+    external: true
+  minio_certs:
+    external: true
+  rabbitmq_data_prod:
+    external: true
+  rabbitmq_certs:
+    external: true
+  faiss_data_prod:
+    external: true
+  fluentd_logs:
+    external: true
+  prometheus_data:
+    external: true

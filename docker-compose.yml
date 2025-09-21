@@ -1,0 +1,159 @@
+version: '3.8'
+
+services:
+  # Database - MongoDB
+  mongo:
+    image: mongo:6.0
+    container_name: vm_mongo
+    restart: unless-stopped
+    environment:
+      MONGO_INITDB_DATABASE: village_market
+    ports:
+      - "27017:27017"
+    volumes:
+      - mongo_data:/data/db
+    networks:
+      - village-marketplace
+
+  # Cache and Sessions - Redis
+  redis:
+    image: redis:7
+    container_name: vm_redis
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    command: ["redis-server", "--save", "60", "1"]
+    volumes:
+      - redis_data:/data
+    networks:
+      - village-marketplace
+
+  # Object Storage - MinIO (S3 compatible)
+  minio:
+    image: quay.io/minio/minio:latest
+    container_name: vm_minio
+    restart: unless-stopped
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    command: server /data --console-address ":9001"
+    volumes:
+      - minio_data:/data
+    networks:
+      - village-marketplace
+
+  # Message Broker - RabbitMQ
+  rabbitmq:
+    image: rabbitmq:3-management
+    container_name: vm_rabbitmq
+    restart: unless-stopped
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+    environment:
+      RABBITMQ_DEFAULT_USER: guest
+      RABBITMQ_DEFAULT_PASS: guest
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+    networks:
+      - village-marketplace
+
+  # Vector Search - FAISS Service
+  faiss:
+    build:
+      context: ./services/faiss
+      dockerfile: Dockerfile
+    container_name: vm_faiss
+    restart: unless-stopped
+    ports:
+      - "5001:5001"
+    volumes:
+      - faiss_data:/app/data
+    depends_on:
+      - mongo
+    networks:
+      - village-marketplace
+
+  # Image Processing Service
+  image-processor:
+    build:
+      context: ./services/image-processor
+      dockerfile: Dockerfile
+    container_name: vm_image_processor
+    restart: unless-stopped
+    env_file: .env.dev
+    ports:
+      - "5002:5002"
+    depends_on:
+      - minio
+      - faiss
+      - mongo
+      - redis
+    networks:
+      - village-marketplace
+
+  # AI Generation Service
+  gen-service:
+    build:
+      context: ./services/gen-service
+      dockerfile: Dockerfile
+    container_name: vm_gen_service
+    restart: unless-stopped
+    env_file: .env.dev
+    ports:
+      - "5003:5003"
+    depends_on:
+      - mongo
+      - redis
+    networks:
+      - village-marketplace
+
+  # Main API Service
+  api:
+    build:
+      context: ./api
+      dockerfile: Dockerfile
+    container_name: vm_api
+    restart: unless-stopped
+    env_file: .env.dev
+    ports:
+      - "4000:4000"
+    depends_on:
+      - mongo
+      - redis
+      - minio
+      - rabbitmq
+    networks:
+      - village-marketplace
+
+  # Web Frontend (optional for local dev)
+  web:
+    build:
+      context: ./web
+      dockerfile: Dockerfile.dev
+    container_name: vm_web
+    restart: unless-stopped
+    env_file: .env.dev
+    ports:
+      - "3000:3000"
+    depends_on:
+      - api
+    networks:
+      - village-marketplace
+    volumes:
+      - ./web:/app
+      - /app/node_modules
+
+volumes:
+  mongo_data:
+  redis_data:
+  minio_data:
+  rabbitmq_data:
+  faiss_data:
+
+networks:
+  village-marketplace:
+    driver: bridge
